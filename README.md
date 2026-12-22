@@ -26,7 +26,6 @@ flowchart LR
 ## Files
 - `src/` Lambda functions
 - `web/index.html` web page (set `API_URL`)
-- `template.yaml` AWS SAM template for the backend and an email alarm (checked with cfn-lint, not yet deployed)
 - `load_test.py` load test (set `API`)
 
 ## Limitations
