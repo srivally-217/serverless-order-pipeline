@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order Processing (AWS)</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 16px; color: #1f2937; }
+  h1 { margin-bottom: 4px; } .sub { color: #6b7280; margin-top: 0; }
+  .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin: 16px 0; }
+  label { display: block; margin: 10px 0 4px; font-weight: 600; font-size: 14px; }
+  input[type=text], select, textarea { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 6px; font: inherit; box-sizing: border-box; }
+  button { margin-top: 12px; padding: 9px 16px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font: inherit; cursor: pointer; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+  .wrap { overflow-x: auto; }
+  .badge { padding: 2px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+  .Submitted { background: #e0e7ff; color: #3730a3; } .Processing { background: #fef3c7; color: #92400e; }
+  .Completed { background: #d1fae5; color: #065f46; } .Failed { background: #fee2e2; color: #991b1b; }
+  #msg { margin-top: 10px; font-size: 14px; } .hint { color: #6b7280; font-size: 13px; }
+  #more { display: none; background: #4b5563; }
+</style>
+</head>
+<body>
+<h1>Order Processing System</h1>
+<p class="sub">Serverless: API Gateway &rarr; Lambda &rarr; SQS &rarr; Lambda worker &rarr; DynamoDB</p>
+
+<div class="card">
+  <h3>Submit a task</h3>
+  <label for="name">Task name</label>
+  <input type="text" id="name" maxlength="100" placeholder="e.g. Invoice for order 101">
+  <label for="type">Task type</label>
+  <select id="type">
+    <option value="INVOICE">Generate invoice: order ID, item, quantity, price</option>
+    <option value="PAYMENT">Validate payment: order ID, amount, UPI/CARD/COD</option>
+    <option value="INVENTORY">Update inventory: LAPTOP/PHONE/HEADPHONES, quantity</option>
+    <option value="RESTOCK">Restock (shop admin): LAPTOP/PHONE/HEADPHONES, quantity</option>
+    <option value="CONFIRMATION">Order confirmation: order ID, email</option>
+  </select>
+  <label for="data">Task input</label>
+  <textarea id="data" rows="2" maxlength="1000" placeholder="ORD101, Laptop, 1, 55000"></textarea>
+  <p class="hint">Example invoice: <b>ORD101, Laptop, 1, 55000</b>. Use <b>abc</b> as the price to see retries and the dead-letter queue.</p>
+  <label for="adminKey">Admin password (only for Restock)</label>
+  <input type="password" id="adminKey">
+  <label><input type="checkbox" id="fail"> Force this task to fail (testing)</label>
+  <button onclick="submitTask()">Submit task</button>
+  <div id="msg"></div>
+</div>
+
+<div class="card">
+  <h3>Check a task</h3>
+  <input type="text" id="lookup" placeholder="Enter a Task ID">
+  <button onclick="lookupTask()">Check status</button>
+  <pre id="lookupOut" class="hint"></pre>
+</div>
+
+<div class="card">
+  <h3>My tasks <span class="hint" id="pollInfo"></span></h3>
+  <p class="hint">Shows only the tasks submitted from this browser, newest first. Old tasks are removed automatically after 7 days.</p>
+  <div class="wrap">
+  <table>
+    <thead><tr><th>ID</th><th>Name</th><th>Type</th><th>Status</th><th>Attempts</th><th>Result / Error</th><th>Action</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  </div>
+  <button id="more" onclick="loadMore()">Load more</button>
+</div>
+
+<script>
+// >>> Your API Gateway "Invoke URL", with NO trailing slash. Check it matches API Gateway. <<<
+const API_URL = "https://YOUR-API-ID.execute-api.ap-south-1.amazonaws.com";
+
+// Each browser gets a random ID, so each visitor sees only their own tasks
+function getClientId() {
+  try {
+    let id = localStorage.getItem('taskClientId');
+    if (!id) {
+      id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+           : 'anon-' + Math.random().toString(16).slice(2) + Date.now().toString(16);
+      localStorage.setItem('taskClientId', id);
+    }
+    return id;
+  } catch (e) { return 'anon-' + Math.random().toString(16).slice(2) + Date.now().toString(16); }
+}
+const CLIENT_ID = getClientId();
+const PAGE_SIZE = 20;
+
+let head = [];        // newest page, refreshed while tasks are running
+let older = [];       // pages added with "Load more"
+let nextKey = null;
+let delay = 2000, timer = null;
+
+const isActive = t => t.Status === 'Submitted' || t.Status === 'Processing';
+
+function schedule() {
+  clearTimeout(timer);
+  const info = document.getElementById('pollInfo');
+  if (!head.some(isActive)) { info.textContent = '(up to date)'; return; }   // nothing running: stop polling
+  info.textContent = '(updating...)';
+  timer = setTimeout(poll, delay);
+}
+async function poll() {
+  if (!document.hidden) { await loadHead(); delay = Math.min(delay * 1.5, 10000); }
+  schedule();
+}
+function wake() { delay = 2000; schedule(); }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadHead().then(wake); } });
+
+async function submitTask() {
+  const body = {
+    clientId: CLIENT_ID,
+    name: document.getElementById('name').value,
+    type: document.getElementById('type').value,
+    data: document.getElementById('data').value,
+    simulateFailure: document.getElementById('fail').checked,
+    adminKey: document.getElementById('adminKey').value
+  };
+  const msg = document.getElementById('msg');
+  try {
+    const r = await fetch(API_URL + '/tasks', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json();
+    msg.textContent = r.ok ? 'Task submitted. Task ID: ' + j.taskId : 'Error: ' + j.error;
+    if (r.ok) { document.getElementById('lookup').value = j.taskId; await loadHead(); wake(); }
+  } catch (e) { msg.textContent = 'Could not reach the API. Check API_URL and CORS settings.'; }
+}
+
+async function lookupTask() {
+  const id = document.getElementById('lookup').value.trim();
+  const out = document.getElementById('lookupOut');
+  try {
+    const r = await fetch(API_URL + '/tasks/' + encodeURIComponent(id) + '?clientId=' + encodeURIComponent(CLIENT_ID));
+    out.textContent = r.ok ? JSON.stringify(await r.json(), null, 2) : 'No task found with that ID in this browser';
+  } catch (e) { out.textContent = 'Could not reach the API.'; }
+}
+
+async function retryTask(id) {
+  const msg = document.getElementById('msg');
+  try {
+    const r = await fetch(API_URL + '/tasks/' + encodeURIComponent(id) + '/retry', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({clientId: CLIENT_ID})});
+    const j = await r.json();
+    msg.textContent = r.ok ? 'Task ' + id + ' sent for retry.' : 'Retry error: ' + j.error;
+    await loadHead(); wake();
+  } catch (e) { msg.textContent = 'Could not reach the API.'; }
+}
+
+function cell(text) { const td = document.createElement('td'); td.textContent = text ?? ''; return td; }
+
+function render() {
+  const seen = new Set(head.map(t => t.TaskId));
+  const all = head.concat(older.filter(t => !seen.has(t.TaskId)));
+  const tbody = document.getElementById('rows');
+  tbody.replaceChildren();
+  for (const t of all) {
+    const tr = document.createElement('tr');
+    tr.append(cell(t.TaskId), cell(t.TaskName), cell(t.TaskType));
+    const st = document.createElement('td');
+    const b = document.createElement('span');
+    b.className = 'badge ' + t.Status; b.textContent = t.Status;
+    st.append(b); tr.append(st);
+    const attempts = (t.Attempts ?? 0) + (t.RetryCount ? ' (retry #' + t.RetryCount + ')' : '');
+    tr.append(cell(attempts), cell(t.Status === 'Completed' ? t.Result : (t.ErrorMessage || '')));
+    const act = document.createElement('td');
+    if (t.Status === 'Failed') {
+      const btn = document.createElement('button');
+      btn.textContent = 'Retry';
+      btn.style.margin = '0'; btn.style.padding = '4px 10px';
+      btn.onclick = () => retryTask(t.TaskId);
+      act.append(btn);
+    }
+    tr.append(act);
+    tbody.append(tr);
+  }
+  document.getElementById('more').style.display = nextKey ? 'inline-block' : 'none';
+}
+
+async function fetchPage(next) {
+  let url = API_URL + '/tasks?clientId=' + encodeURIComponent(CLIENT_ID) + '&limit=' + PAGE_SIZE;
+  if (next) url += '&next=' + encodeURIComponent(next);
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('bad response');
+  return r.json();
+}
+
+async function loadHead() {
+  try {
+    const data = await fetchPage(null);
+    head = data.tasks;
+    if (older.length === 0) nextKey = data.next;   // keep the paging position once older pages are loaded
+    render();
+  } catch (e) { /* API not reachable yet */ }
+}
+
+async function loadMore() {
+  if (!nextKey) return;
+  try {
+    const data = await fetchPage(nextKey);
+    older = older.concat(data.tasks);
+    nextKey = data.next;
+    render();
+  } catch (e) { document.getElementById('msg').textContent = 'Could not load more tasks.'; }
+}
+
+loadHead().then(schedule);
+</script>
+</body>
+</html>
